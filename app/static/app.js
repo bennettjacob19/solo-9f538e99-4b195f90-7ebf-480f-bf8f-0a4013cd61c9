@@ -252,6 +252,187 @@
     } catch (e) { show($("#history-out"), e.data || e.message, "bad"); }
   });
 
+  // ------------------------------------------------------- byte forensics
+  function el(tag, cls, text) {
+    const node = document.createElement(tag);
+    if (cls) node.className = cls;
+    if (text !== undefined && text !== null) node.textContent = text;
+    return node;
+  }
+
+  function renderHexdump(rep, segAt) {
+    const box = $("#forensics-hexdump");
+    box.innerHTML = "";
+    const hex = rep.hex;
+    const ascii = rep.ascii || "";
+    for (let line = 0; line < rep.length; line += 16) {
+      const row = el("div", "hx-line");
+      row.appendChild(el("span", "hx-off",
+        String(rep.lo + line).padStart(8, "0")));
+      const bytes = el("span", "hx-bytes");
+      for (let k = 0; k < 16 && line + k < rep.length; k++) {
+        const i = line + k;
+        const seg = segAt[i];
+        const state = seg ? seg.state : "unknown";
+        const byte = el("span", "hb hb-" + state,
+          hex.substr(i * 2, 2).toUpperCase());
+        if (state === "source") {
+          byte.style.color = colorFor(seg.source.client_id);
+          byte.title = `offset ${rep.lo + i}: ${hex.substr(i * 2, 2)} ← ` +
+            `${seg.source.client_id} ${seg.source.request_id} ` +
+            `${seg.source.method}（账本 #${seg.source.seq}）`;
+        } else if (state === "verify") {
+          byte.title = `offset ${rep.lo + i}: ${hex.substr(i * 2, 2)} ` +
+            `待核对（最近确认 ${seg.last_source.client_id} ` +
+            `${seg.last_source.request_id}）`;
+        } else {
+          byte.title = `offset ${rep.lo + i}: ${hex.substr(i * 2, 2)} 未知`;
+        }
+        bytes.appendChild(byte);
+      }
+      row.appendChild(bytes);
+      row.appendChild(el("span", "hx-ascii", ascii.substr(line, 16)));
+      box.appendChild(row);
+    }
+  }
+
+  function renderForensics(rep) {
+    const meta = $("#forensics-meta");
+    const v = rep.summary.verify_bytes;
+    meta.className = "pill " + (v ? "bad" : "ok");
+    meta.textContent =
+      `取证时刻 账本序号 #${rep.snapshot.ledger_seq} · [${rep.lo}, ${rep.hi}) ` +
+      `${rep.length}B · ${rep.summary.segments} 段：已溯源 ${rep.summary.source_bytes}B / ` +
+      `未知 ${rep.summary.unknown_bytes}B / 待核对 ${v}B`;
+
+    const segAt = new Array(rep.length);
+    for (const seg of rep.segments) {
+      for (let i = seg.lo - rep.lo; i < seg.hi - rep.lo; i++) segAt[i] = seg;
+    }
+
+    const track = $("#forensics-track");
+    track.innerHTML = "";
+    for (const seg of rep.segments) {
+      const box = el("div", "fseg fseg-" + seg.state);
+      box.style.left = (100 * (seg.lo - rep.lo) / rep.length) + "%";
+      box.style.width = (100 * seg.length / rep.length) + "%";
+      let label = "未知";
+      if (seg.state === "source") {
+        const src = seg.source;
+        box.style.background = colorFor(src.client_id);
+        label = `${src.client_id}·${src.request_id}`;
+        box.title = `[${seg.lo}, ${seg.hi}) ${seg.length}B · ${src.client_id} · ` +
+          `${src.request_id} · ${src.method}（确认序号 #${src.seq}）`;
+      } else if (seg.state === "verify") {
+        label = "待核对";
+        box.title = `[${seg.lo}, ${seg.hi}) ${seg.length}B 待核对；最近确认写入 ` +
+          `${seg.last_source.client_id} ${seg.last_source.request_id} ` +
+          `${seg.last_source.method}（#${seg.last_source.seq}）`;
+      } else {
+        box.title = `[${seg.lo}, ${seg.hi}) ${seg.length}B · 未知：无已确认写入记录`;
+      }
+      if (seg.state === "verify" || seg.length / rep.length > 0.12) {
+        box.textContent = label;
+      }
+      track.appendChild(box);
+    }
+
+    renderHexdump(rep, segAt);
+
+    const tbody = $("#forensics-table tbody");
+    tbody.innerHTML = "";
+    for (const seg of rep.segments) {
+      const tr = document.createElement("tr");
+      if (seg.state === "verify") tr.className = "row-verify";
+      if (seg.state === "unknown") tr.className = "row-unknown";
+
+      tr.appendChild(el("td", "mono", `[${seg.lo}, ${seg.hi})`));
+      tr.appendChild(el("td", "mono", String(seg.length)));
+
+      const badgeTd = el("td");
+      const badgeText = seg.state === "source" ? "已溯源"
+        : seg.state === "verify" ? "待核对" : "未知";
+      badgeTd.appendChild(el("span", "badge badge-" + seg.state, badgeText));
+      tr.appendChild(badgeTd);
+
+      const ref = seg.state === "source" ? seg.source
+        : seg.state === "verify" ? seg.last_source : null;
+
+      const clientTd = el("td");
+      if (ref) {
+        const dot = el("span", "cdot");
+        dot.style.background = colorFor(ref.client_id);
+        clientTd.appendChild(dot);
+        clientTd.appendChild(document.createTextNode(ref.client_id));
+      } else {
+        clientTd.textContent = "—";
+      }
+      tr.appendChild(clientTd);
+
+      tr.appendChild(el("td", "mono", ref ? ref.request_id : "—"));
+      tr.appendChild(el("td", "", ref ? ref.method : "—"));
+
+      const note = el("td", "fnote");
+      if (seg.state === "source") {
+        note.textContent = `按确认成功先后取最新写入（账本 #${ref.seq}）；新旧字节相同也以此为准`;
+      } else if (seg.state === "unknown") {
+        note.textContent = "没有任何已确认写入覆盖该区间";
+      } else {
+        note.textContent = `盘上字节与最近确认写入 #${ref.seq} 的值不同，` +
+          `${seg.mismatch_count} 字节标为待核对，其余字节照常溯源`;
+        if (seg.mismatches && seg.mismatches.length) {
+          note.appendChild(el("div", "msamp",
+            seg.mismatches.map((m) =>
+              `@${m.offset} 实际${m.actual} / 期望${m.expected}`).join("　")));
+        }
+      }
+      tr.appendChild(note);
+      tbody.appendChild(tr);
+    }
+
+    show($("#forensics-out"), rep, v ? "warn" : "ok");
+  }
+
+  let forensicsRun = 0;
+  async function runForensics() {
+    const f = $("#forensics-form");
+    const meta = $("#forensics-meta");
+    const my = ++forensicsRun;
+    try {
+      const lo = Number(f.elements.lo.value);
+      const hi = Number(f.elements.hi.value);
+      meta.className = "pill";
+      meta.textContent = "查询中…";
+      const rep = await api("GET",
+        `/api/forensics?lo=${encodeURIComponent(lo)}&hi=${encodeURIComponent(hi)}`);
+      if (my !== forensicsRun) return;
+      renderForensics(rep);
+    } catch (e) {
+      if (my !== forensicsRun) return;
+      meta.className = "pill bad";
+      meta.textContent = "查询失败";
+      show($("#forensics-out"), e.data || e.message, "bad");
+    }
+  }
+
+  $("#forensics-form").addEventListener("submit", (ev) => {
+    ev.preventDefault();
+    runForensics();
+  });
+  $("#forensics-seg-demo").addEventListener("click", () => {
+    const f = $("#forensics-form");
+    f.elements.lo.value = 0;
+    f.elements.hi.value = 256;
+    runForensics();
+  });
+  $("#forensics-full").addEventListener("click", () => {
+    const f = $("#forensics-form");
+    f.elements.lo.value = 0;
+    f.elements.hi.value = document.body.dataset.diskBytes || "8192";
+    runForensics();
+  });
+
   refresh();
+  runForensics();
   setInterval(refresh, 4000);
 })();

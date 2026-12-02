@@ -103,6 +103,12 @@ def create_app(store: Store | None = None) -> Flask:
         hi = _as_int(request.args.get("hi", str(st().disk_bytes)), "hi")
         return jsonify(st().dump(lo, hi))
 
+    @app.get("/api/forensics")
+    def forensics():  # type: ignore[no-untyped-def]
+        lo = _as_int(request.args.get("lo", "0"), "lo")
+        hi = _as_int(request.args.get("hi", str(st().disk_bytes)), "hi")
+        return jsonify(st().forensics(lo, hi))
+
     # ----------------------------------------------------------------- leases
     @app.post("/api/leases")
     def acquire_lease():  # type: ignore[no-untyped-def]

@@ -155,16 +155,46 @@ CREATE TABLE IF NOT EXISTS lease_requests (
     result       TEXT NOT NULL,            -- cached JSON response
     created_at   REAL NOT NULL
 );
+-- One row per *confirmed successful* disk write, in confirmation order.
+-- ``kind='write'`` is a normal /api/writes commit; ``kind='continue'`` is a
+-- parked hold whose continue actually landed.  Holds that are only registered,
+-- rejected writes and idempotent replays never append a row.  The payload is
+-- the exact byte string that was fsynced to disk, so a later forensic query
+-- can compare the actual surface against the last confirmed write.
+CREATE TABLE IF NOT EXISTS write_events (
+    seq          INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind         TEXT NOT NULL,            -- write | continue
+    request_id   TEXT NOT NULL,
+    client_id    TEXT NOT NULL,
+    lease_id     INTEGER NOT NULL,
+    lo           INTEGER NOT NULL,
+    hi           INTEGER NOT NULL,
+    payload      BLOB NOT NULL,
+    confirmed_at REAL NOT NULL
+);
 CREATE INDEX IF NOT EXISTS leases_client ON leases(client_id, status);
+CREATE INDEX IF NOT EXISTS write_events_range ON write_events(lo, hi);
+CREATE INDEX IF NOT EXISTS write_events_request ON write_events(request_id);
 """
 
 
 class Store:
     def __init__(self, config: dict[str, Any]):
+        self._config = dict(config)
         self.disk_bytes = int(config["disk_bytes"])
         self.disk_path = config["disk_path"]
         self.db_path = config["db_path"]
         self._lock = threading.RLock()
+        # Optional chaos hook used by tests/scripts to emulate a process dying
+        # while a write is only partially on the disk image.  The HTTP service
+        # never sets it, so production writes always run the full path.
+        fault = config.get("write_fault")
+        if fault is None:
+            self._crash_partial: int | None = None
+            self._crash_exit_code = 137
+        else:
+            self._crash_partial = max(0, int(fault.get("partial_bytes", 0)))
+            self._crash_exit_code = int(fault.get("exit_code", 137))
         for path in (self.disk_path, self.db_path):
             parent = os.path.dirname(path)
             if parent:
@@ -334,6 +364,16 @@ class Store:
     def _write_disk(self, lo: int, payload: bytes) -> None:
         with open(self.disk_path, "r+b") as fh:
             fh.seek(lo)
+            if self._crash_partial is not None:
+                # Fault injection: land only the first N bytes (durably), then
+                # hard-exit exactly like a killed process.  The caller's SQLite
+                # transaction -- including the write_events insert -- is never
+                # committed, so the write stays unconfirmed.
+                partial = payload[: min(self._crash_partial, len(payload))]
+                fh.write(partial)
+                fh.flush()
+                os.fsync(fh.fileno())
+                os._exit(self._crash_exit_code)
             fh.write(payload)
             fh.flush()
             os.fsync(fh.fileno())
@@ -342,6 +382,35 @@ class Store:
         with open(self.disk_path, "rb") as fh:
             fh.seek(lo)
             return fh.read(length)
+
+    @staticmethod
+    def _append_write_event(
+        conn: sqlite3.Connection,
+        *,
+        kind: str,
+        request_id: str,
+        client_id: str,
+        lease_id: int,
+        lo: int,
+        hi: int,
+        payload: bytes,
+    ) -> int:
+        """Record one confirmed successful write in confirmation order."""
+        cur = conn.execute(
+            "INSERT INTO write_events(kind, request_id, client_id, lease_id, "
+            "lo, hi, payload, confirmed_at) VALUES(?,?,?,?,?,?,?,?)",
+            (
+                kind,
+                request_id,
+                client_id,
+                lease_id,
+                lo,
+                hi,
+                sqlite3.Binary(payload),
+                time.time(),
+            ),
+        )
+        return int(cur.lastrowid)
 
     # ---------------------------------------------------------------- leases
     def acquire(
@@ -611,6 +680,16 @@ class Store:
                 }
             else:
                 self._write_disk(lo, payload)
+                event_seq = self._append_write_event(
+                    conn,
+                    kind="write",
+                    request_id=request_id,
+                    client_id=lease.client_id,
+                    lease_id=lease.lease_id,
+                    lo=lo,
+                    hi=hi,
+                    payload=payload,
+                )
                 result = {
                     "replayed": False,
                     "request_id": request_id,
@@ -618,6 +697,7 @@ class Store:
                     "range": [lo, hi],
                     "status": "written",
                     "reason": None,
+                    "event_seq": event_seq,
                     "lease": lease.as_dict(),
                 }
             conn.execute(
@@ -752,6 +832,16 @@ class Store:
             lease = self._get_lease(conn, row["lease_id"])
             if self._exclusive(conn, lease, lo, hi):
                 self._write_disk(lo, row["payload"])
+                event_seq = self._append_write_event(
+                    conn,
+                    kind="continue",
+                    request_id=request_id,
+                    client_id=lease.client_id,
+                    lease_id=lease.lease_id,
+                    lo=lo,
+                    hi=hi,
+                    payload=bytes(row["payload"]),
+                )
                 result = {
                     "replayed": False,
                     "request_id": request_id,
@@ -759,6 +849,7 @@ class Store:
                     "range": [lo, hi],
                     "status": "written",
                     "reason": None,
+                    "event_seq": event_seq,
                     "lease": lease.as_dict(),
                 }
             else:
@@ -839,6 +930,172 @@ class Store:
             "range": [row["lo"], row["hi"]],
             "donor_lease": row["donor_lease"],
             "new_lease": row["new_lease"],
+        }
+
+    # ------------------------------------------------------------- forensics
+    METHOD_LABELS = {"write": "普通写入", "continue": "续写"}
+
+    @staticmethod
+    def _source_ref(ev: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "seq": ev["seq"],
+            "kind": ev["kind"],
+            "method": Store.METHOD_LABELS.get(ev["kind"], ev["kind"]),
+            "client_id": ev["client_id"],
+            "request_id": ev["request_id"],
+            "lease_id": ev["lease_id"],
+        }
+
+    def forensics(self, lo: Any, hi: Any) -> dict[str, Any]:
+        """Read ``[lo, hi)`` from the surface and attribute every byte.
+
+        Attribution rules (per byte, in confirmation order)::
+
+        * the source is the *latest confirmed successful* write event whose
+          range covers the byte -- normal writes and hold-continuations share
+          one monotonic ``write_events`` order; equal new bytes still win for
+          the newer request;
+        * a hold that was only registered, a rejected write and a same-request
+          replay never append an event and therefore never change a source;
+        * bytes no confirmed event ever covered are ``unknown`` (未知);
+        * if the actual surface byte differs from the payload of the latest
+          confirmed event covering it (e.g. the process died mid-write and the
+          write never committed), that single byte is ``verify`` (待核对);
+          matching bytes keep their normal source.
+
+        The disk segment and the ledger rows are read while holding the same
+        process-wide lock that serialises write transactions, so the surface
+        and the sources in one answer are one instant.  Only ``[lo, hi)`` is
+        read from the image and only overlapping events are fetched via the
+        range index -- a small query never scans the whole disk.
+        """
+        self._check_range(lo, hi)
+        length = hi - lo
+
+        with self._lock:
+            conn = self._connect()
+            try:
+                event_rows = conn.execute(
+                    "SELECT seq, kind, request_id, client_id, lease_id, lo, hi, "
+                    "payload FROM write_events WHERE lo < ? AND hi > ? ORDER BY seq",
+                    (hi, lo),
+                ).fetchall()
+                max_seq = int(
+                    conn.execute(
+                        "SELECT COALESCE(MAX(seq), 0) AS s FROM write_events"
+                    ).fetchone()["s"]
+                )
+                disk = self._read_disk(lo, length)
+            finally:
+                conn.close()
+
+        events = [
+            {
+                "seq": int(r["seq"]),
+                "kind": r["kind"],
+                "request_id": r["request_id"],
+                "client_id": r["client_id"],
+                "lease_id": int(r["lease_id"]),
+                "lo": int(r["lo"]),
+                "hi": int(r["hi"]),
+                "payload": bytes(r["payload"]),
+            }
+            for r in event_rows
+        ]
+
+        # Ascending sweep: the last event that covers a byte is its source.
+        owner_seq: list[int] = [0] * length
+        by_seq: dict[int, dict[str, Any]] = {}
+        for ev in events:
+            by_seq[ev["seq"]] = ev
+            first = max(lo, ev["lo"]) - lo
+            last = min(hi, ev["hi"]) - lo
+            for i in range(first, last):
+                owner_seq[i] = ev["seq"]
+
+        # Per-byte classification key: ("unknown", 0) | ("source", event_seq)
+        # | ("verify", event_seq).  Run-length encode equal keys into the
+        # contiguous same-source intervals the operator asks for.
+        segments: list[dict[str, Any]] = []
+        counts = {"source": 0, "unknown": 0, "verify": 0}
+        i = 0
+        while i < length:
+            seq = owner_seq[i]
+            if seq == 0:
+                state, key_seq = "unknown", 0
+            else:
+                ev = by_seq[seq]
+                expected = ev["payload"][lo + i - ev["lo"]]
+                state = "source" if disk[i] == expected else "verify"
+                key_seq = seq
+
+            j = i + 1
+            mismatches: list[dict[str, Any]] = []
+            while j < length:
+                next_seq = owner_seq[j]
+                if next_seq == 0:
+                    next_state = "unknown"
+                    next_key = 0
+                else:
+                    next_ev = by_seq[next_seq]
+                    next_expected = next_ev["payload"][lo + j - next_ev["lo"]]
+                    next_state = (
+                        "source" if disk[j] == next_expected else "verify"
+                    )
+                    next_key = next_seq
+                if next_state != state or next_key != key_seq:
+                    break
+                j += 1
+
+            run_lo, run_hi = lo + i, lo + j
+            seg: dict[str, Any] = {
+                "lo": run_lo,
+                "hi": run_hi,
+                "length": j - i,
+                "state": state,
+            }
+            counts[state] += j - i
+            if state == "unknown":
+                seg["source"] = None
+            else:
+                ev = by_seq[key_seq]
+                ref = self._source_ref(ev)
+                if state == "source":
+                    seg["source"] = ref
+                else:
+                    seg["source"] = None
+                    seg["last_source"] = ref
+                    for k in range(i, j):
+                        off = lo + k
+                        exp = ev["payload"][off - ev["lo"]]
+                        if disk[k] != exp and len(mismatches) < 16:
+                            mismatches.append(
+                                {
+                                    "offset": off,
+                                    "actual": f"{disk[k]:02x}",
+                                    "expected": f"{exp:02x}",
+                                }
+                            )
+                    seg["mismatch_count"] = j - i
+                    seg["mismatches"] = mismatches
+            segments.append(seg)
+            i = j
+
+        return {
+            "lo": lo,
+            "hi": hi,
+            "length": length,
+            "disk_bytes": self.disk_bytes,
+            "hex": disk.hex(),
+            "ascii": _ascii(disk),
+            "snapshot": {"ledger_seq": max_seq, "at": time.time()},
+            "segments": segments,
+            "summary": {
+                "segments": len(segments),
+                "source_bytes": counts["source"],
+                "unknown_bytes": counts["unknown"],
+                "verify_bytes": counts["verify"],
+            },
         }
 
     # ---------------------------------------------------------------- status

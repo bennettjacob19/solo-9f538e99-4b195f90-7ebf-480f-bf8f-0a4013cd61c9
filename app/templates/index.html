@@ -6,7 +6,7 @@
   <title>双路恢复 · 定长虚拟盘租约台</title>
   <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
 </head>
-<body>
+<body data-disk-bytes="{{ disk_bytes }}">
 <header>
   <h1>双路恢复 · 定长虚拟盘租约台</h1>
   <p class="sub">两路客户端申领排他字节范围锁，凭锁写盘；尾段可移交，落盘前可暂停。
@@ -14,6 +14,37 @@
 </header>
 
 <main>
+  <section class="panel wide" id="forensics-panel">
+    <h2>字节来源追查 · 盘面取证</h2>
+    <p class="hint">填入字节区间后同时读取<strong>实际盘面</strong>与<strong>已确认写入账本</strong>（同一时刻快照），
+      按连续同源区间列出客户端、请求号与写入方式。普通写入与续写按确认成功的先后定来源；
+      新旧字节相同也以新写入为准；仅登记暂停、拒绝、同号重放不改来源；无记录为<span class="tag-unknown">未知</span>，
+      盘上字节与最近确认写入不符的字节标为<span class="tag-verify">待核对</span>。</p>
+    <form id="forensics-form" class="grid">
+      <label>起始 lo <input name="lo" type="number" min="0" value="0" required></label>
+      <label>结束 hi <input name="hi" type="number" min="1" value="256" required></label>
+      <label class="forensics-actions">
+        <button type="submit">追查来源</button>
+        <button type="button" class="ghost" id="forensics-seg-demo">示例区间 [0,256)</button>
+        <button type="button" class="ghost" id="forensics-full">全盘 [0,{{ disk_bytes }})</button>
+      </label>
+      <span id="forensics-meta" class="pill">尚未查询</span>
+    </form>
+    <div id="forensics-track" class="ftrack" aria-label="来源分段图层"></div>
+    <div id="forensics-hexdump" class="hexdump"></div>
+    <table id="forensics-table">
+      <thead><tr>
+        <th>连续同源区间</th><th>长度</th><th>判定</th><th>客户端</th>
+        <th>请求号</th><th>写入方式</th><th>说明</th>
+      </tr></thead>
+      <tbody></tbody>
+    </table>
+    <details class="raw-details">
+      <summary>原始响应 JSON</summary>
+      <pre id="forensics-out" class="out"></pre>
+    </details>
+  </section>
+
   <section class="panel" id="leases-panel">
     <h2>锁与区间</h2>
     <div class="toolbar">
